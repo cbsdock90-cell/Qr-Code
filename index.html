@@ -1026,8 +1026,9 @@ Syamsu Hidaya</textarea>
           </div>
           <div class="card-body">
             <div class="segmented" role="tablist">
-              <button type="button" class="active" data-stamptab="auto">Buat Stempel Resmi (Vektor)</button>
-              <button type="button" data-stamptab="upload">Upload Gambar Stempel</button>
+              <button type="button" class="active" data-stamptab="auto">Stempel Vektor</button>
+              <button type="button" data-stamptab="upload">Upload Gambar (Di QR)</button>
+              <button type="button" data-stamptab="url">File Stempel HD (Asli)</button>
             </div>
 
             <!-- Tab 1: Parametric Vector Stamp -->
@@ -1072,12 +1073,33 @@ Syamsu Hidaya</textarea>
                 <button type="button" class="btn btn-soft btn-sm" id="btnPickStamp">Pilih Gambar Stempel</button>
                 <button type="button" class="btn btn-danger-ghost btn-sm" id="btnClearStampImg">Hapus Gambar</button>
               </div>
-              <div class="field">
-                <div class="label-bar">
-                  <label class="field-label" for="rangeStampThreshold">Sensitivitas Hapus Latar Stempel</label>
-                  <span class="val-pill" id="valStampThreshold">205</span>
+              <div class="field-row">
+                <div class="field">
+                  <div class="label-bar">
+                    <label class="field-label" for="rangeStampThreshold">Sensitivitas Latar</label>
+                    <span class="val-pill" id="valStampThreshold">205</span>
+                  </div>
+                  <input type="range" id="rangeStampThreshold" min="80" max="245" value="205" />
                 </div>
-                <input type="range" id="rangeStampThreshold" min="80" max="245" value="205" />
+                <div class="field">
+                  <label class="field-label" for="selectStampQuality">Ketajaman Stempel di QR</label>
+                  <select id="selectStampQuality" autocomplete="off">
+                    <option value="112">Ringkas (112 px)</option>
+                    <option value="152" selected>Tajam HD (152 px — Rekomendasi)</option>
+                    <option value="188">Ultra Tajam (188 px — QR Rapat)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <!-- Tab 3: Original HD Stamp File URL (e.g. stempel.png on GitHub Pages) -->
+            <div id="stampTabUrl" class="field hidden" style="gap:10px;">
+              <div class="field">
+                <label class="field-label" for="inputStampUrl">Nama File / URL Gambar Stempel Asli (100% Tajam Tanpa Kompresi)</label>
+                <input type="text" id="inputStampUrl" value="stempel.png" placeholder="Contoh: stempel.png atau https://domain.com/stempel.png" />
+              </div>
+              <div class="info-banner">
+                <strong>Tips Kualitas 100% Asli:</strong> Unggah file PNG stempel transparan Anda (misal <code>stempel.png</code>) ke folder yang sama dengan <code>index.html</code> di GitHub Pages Anda. QR Code tetap sangat ringkas dan stempel tampil 100% tajam berwarna asli saat di-scan!
               </div>
             </div>
 
@@ -1749,7 +1771,7 @@ Syamsu Hidaya</textarea>
       const dtBytes = enc.encode(dateStr || '').subarray(0, 64);
       const idBytes = enc.encode(verId || '').subarray(0, 64);
       const hasMeta = (dtBytes.length > 0 || idBytes.length > 0) ? 1 : 0;
-      const hasStamp = (stamp && (stamp.mode === 1 || stamp.mode === 2)) ? 1 : 0;
+      const hasStamp = (stamp && (stamp.mode === 1 || stamp.mode === 2 || stamp.mode === 3)) ? 1 : 0;
 
       const chunks = [];
       const push = arr => chunks.push(arr instanceof Uint8Array ? arr : new Uint8Array(arr));
@@ -1812,6 +1834,9 @@ Syamsu Hidaya</textarea>
         } else if (stamp.mode === 2 && stamp.stBits) {
           push([stamp.stW & 0xFF, stamp.stH & 0xFF]);
           push(stamp.stBits);
+        } else if (stamp.mode === 3 && stamp.url) {
+          const urlB = enc.encode(stamp.url).subarray(0, 180);
+          push([urlB.length]); push(urlB);
         }
       }
 
@@ -1905,6 +1930,10 @@ Syamsu Hidaya</textarea>
           const stBits = buf.subarray(off, off + bLen);
           off += bLen;
           stamp = { mode, colorIdx, posIdx, shapeIdx, opacityStep, sizeStep, stW, stH, stBits };
+        } else if (mode === 3) {
+          const uLen = buf[off++];
+          const url = dec.decode(buf.subarray(off, off + uLen)); off += uLen;
+          stamp = { mode, colorIdx, posIdx, shapeIdx, opacityStep, sizeStep, url };
         }
       }
 
@@ -1948,8 +1977,9 @@ Syamsu Hidaya</textarea>
 
     /**
      * Render smooth 1-bit bitmap in any ink hex color (iOS Safari safe)
+     * crispMode=true preserves tiny letters inside uploaded stamps without smudging!
      */
-    function renderSmooth1BitCanvas(bits, sw, sh, hexColor, scale = 4) {
+    function renderSmooth1BitCanvas(bits, sw, sh, hexColor, scale = 4, crispMode = false) {
       const rawC = document.createElement('canvas');
       rawC.width = sw; rawC.height = sh;
       const rCtx = rawC.getContext('2d');
@@ -1983,16 +2013,21 @@ Syamsu Hidaya</textarea>
       const alphaIn = new Float32Array(ow * oh);
       for (let i = 0; i < ow * oh; i++) alphaIn[i] = ud[i * 4 + 3];
 
-      const s1 = smoothAlphaBuffer(alphaIn, ow, oh, 2);
-      const s2 = smoothAlphaBuffer(s1, ow, oh, 1);
+      // Stamps with fine curved lettering need crisp 1px edge smoothing only (no heavy radius=2 smudge!)
+      const smoothed = crispMode
+        ? smoothAlphaBuffer(alphaIn, ow, oh, 1)
+        : smoothAlphaBuffer(smoothAlphaBuffer(alphaIn, ow, oh, 2), ow, oh, 1);
+
+      const lo = crispMode ? 105 : 92;
+      const span = crispMode ? 52 : 73;
 
       for (let i = 0; i < ow * oh; i++) {
-        const v = s2[i];
+        const v = smoothed[i];
         const p = i * 4;
-        if (v < 92) {
+        if (v < lo) {
           ud[p + 3] = 0;
         } else {
-          const t = Math.min(1, (v - 92) / 73);
+          const t = Math.min(1, (v - lo) / span);
           const crisp = t * t * (3 - 2 * t);
           ud[p] = cr; ud[p + 1] = cg; ud[p + 2] = cb;
           ud[p + 3] = Math.round(crisp * 255);
@@ -2032,15 +2067,39 @@ Syamsu Hidaya</textarea>
       ctx.restore();
     }
 
+    const stampUrlImgCache = new Map();
+    function loadStampUrlImage(url, onReady) {
+      if (!url) return null;
+      const cached = stampUrlImgCache.get(url);
+      if (cached && cached.loaded) return cached.img;
+      if (!cached) {
+        const entry = { img: new Image(), loaded: false };
+        entry.img.crossOrigin = 'anonymous';
+        entry.img.onload = () => { entry.loaded = true; if (onReady) onReady(); };
+        entry.img.src = url;
+        stampUrlImgCache.set(url, entry);
+      }
+      return null;
+    }
+
     /**
-     * Render Razor-Sharp Official Vector Stamp OR Uploaded Stamp Image onto a Canvas
+     * Render Razor-Sharp Official Vector Stamp OR Uploaded Stamp Image OR HD Stamp URL onto a Canvas
      */
-    function renderStampCanvas(stamp) {
+    function renderStampCanvas(stamp, onAsyncReady) {
       if (!stamp) return null;
       const color = STAMP_PALETTE[stamp.colorIdx] || STAMP_PALETTE[0];
 
+      if (stamp.mode === 3 && stamp.url) {
+        const resolved = /^https?:\/\//i.test(stamp.url)
+          ? stamp.url
+          : ((state.baseUrl && /^https?:\/\//i.test(state.baseUrl))
+              ? new URL(stamp.url, state.baseUrl).href
+              : stamp.url);
+        return loadStampUrlImage(resolved, onAsyncReady);
+      }
+
       if (stamp.mode === 2 && stamp.stBits && stamp.stW && stamp.stH) {
-        return renderSmooth1BitCanvas(stamp.stBits, stamp.stW, stamp.stH, color, 4);
+        return renderSmooth1BitCanvas(stamp.stBits, stamp.stW, stamp.stH, color, 3, true);
       }
 
       if (stamp.mode !== 1) return null;
@@ -2203,9 +2262,9 @@ Syamsu Hidaya</textarea>
     /**
      * Composite Canvas: combines Official Stamp + Razor-Sharp Signature cleanly!
      */
-    function renderCompositeSignatureCanvas(decoded) {
+    function renderCompositeSignatureCanvas(decoded, onAsyncReady) {
       const sigCanvas = renderDecodedSignatureCanvas(decoded);
-      const stampCanvas = decoded && decoded.stamp ? renderStampCanvas(decoded.stamp) : null;
+      const stampCanvas = decoded && decoded.stamp ? renderStampCanvas(decoded.stamp, onAsyncReady) : null;
       if (!sigCanvas && !stampCanvas) return null;
       if (sigCanvas && !stampCanvas) return sigCanvas;
 
@@ -2269,7 +2328,7 @@ Syamsu Hidaya</textarea>
 
       const sigBox = document.createElement('div');
       sigBox.className = 'verify-sig-box';
-      const sigCanvas = renderCompositeSignatureCanvas(decoded);
+      const sigCanvas = renderCompositeSignatureCanvas(decoded, () => populateVerifyBody(containerEl, decoded));
       if (sigCanvas) {
         sigBox.appendChild(sigCanvas);
       } else {
@@ -2395,6 +2454,8 @@ Syamsu Hidaya</textarea>
       stampRawImage: null,
       stampCleanCanvas: null,
       stampThreshold: 205,
+      stampQuality: 152,
+      stampUrl: 'stempel.png',
 
       baseUrl: defaultHostedBase,
       qrStyle: 'square',
@@ -2451,6 +2512,7 @@ Syamsu Hidaya</textarea>
       chkEnableStamp: $('chkEnableStamp'),
       stampTabAuto: $('stampTabAuto'),
       stampTabUpload: $('stampTabUpload'),
+      stampTabUrl: $('stampTabUrl'),
       selectStampShape: $('selectStampShape'),
       inputStampTop: $('inputStampTop'),
       inputStampCenter: $('inputStampCenter'),
@@ -2463,6 +2525,8 @@ Syamsu Hidaya</textarea>
       btnClearStampImg: $('btnClearStampImg'),
       rangeStampThreshold: $('rangeStampThreshold'),
       valStampThreshold: $('valStampThreshold'),
+      selectStampQuality: $('selectStampQuality'),
+      inputStampUrl: $('inputStampUrl'),
       selectStampColor: $('selectStampColor'),
       selectStampPos: $('selectStampPos'),
       rangeStampSize: $('rangeStampSize'),
@@ -2934,6 +2998,38 @@ Syamsu Hidaya</textarea>
     }
 
     /**
+     * Area-Average 1-bit sampler dedicated for Uploaded Stamps:
+     * Preserves crisp inner whitespace in small curved letters (A, O, E, R, S) without bloating!
+     */
+    function sampleStampTo1Bit(canvas, maxW, maxH) {
+      const sw = canvas.width, sh = canvas.height;
+      const ratio = Math.min(maxW / sw, maxH / sh, 1);
+      const tw = Math.max(32, Math.min(240, Math.round(sw * ratio)));
+      const th = Math.max(32, Math.min(240, Math.round(sh * ratio)));
+
+      // Let Canvas high-quality bicubic/area downsampler compute crisp anti-aliased averages
+      const tmp = document.createElement('canvas');
+      tmp.width = tw; tmp.height = th;
+      const tCtx = tmp.getContext('2d', { willReadFrequently: true });
+      tCtx.imageSmoothingEnabled = true;
+      tCtx.imageSmoothingQuality = 'high';
+      tCtx.drawImage(canvas, 0, 0, tw, th);
+
+      const d = tCtx.getImageData(0, 0, tw, th).data;
+      const rawBin = new Uint8Array(tw * th);
+      for (let i = 0; i < tw * th; i++) {
+        // Balanced area-average threshold keeps thin strokes crisp & letter holes completely open
+        if (d[i * 4 + 3] >= 108) rawBin[i] = 1;
+      }
+
+      const bits = new Uint8Array(Math.ceil((tw * th) / 8));
+      for (let i = 0; i < tw * th; i++) {
+        if (rawBin[i]) bits[i >> 3] |= (1 << (7 - (i & 7)));
+      }
+      return { w: tw, h: th, bits };
+    }
+
+    /**
      * Max-pooling 1-bit sampler with speckle removal (for Bitmap mode)
      */
     function sampleCanvasTo1Bit(canvas, maxW, maxH) {
@@ -3040,8 +3136,11 @@ Syamsu Hidaya</textarea>
       const base = (state.baseUrl || '').trim().replace(/#.*$/, '');
       const prefix = base ? `${base}#` : '#';
 
-      // Target byte budget based on ECC so QR stays cleanly scannable with center logo
-      const maxCharsByEcc = { M: 760, Q: 580, H: 460 };
+      // Target byte budget based on ECC (give generous budget when user explicitly uploads HD stamp image)
+      const isUploadedStamp = state.stampEnabled && state.stampTab === 'upload' && !!state.stampCleanCanvas;
+      const maxCharsByEcc = isUploadedStamp
+        ? { M: 1750, Q: 1380, H: 1080 }
+        : { M: 760, Q: 580, H: 460 };
       const budget = maxCharsByEcc[state.ecc] || 580;
 
       const qualityPresets = {
@@ -3054,10 +3153,21 @@ Syamsu Hidaya</textarea>
       let finalDecoded = null;
 
       // Build optional Stamp payload
-      function makeStampPayload(maxStampDim = 96) {
+      function makeStampPayload(maxStampDim = state.stampQuality) {
         if (!state.stampEnabled) return null;
+        if (state.stampTab === 'url' && state.stampUrl.trim()) {
+          return {
+            mode: 3,
+            colorIdx: state.stampColor,
+            posIdx: state.stampPos,
+            shapeIdx: 0,
+            opacityStep: state.stampOpacityStep,
+            sizeStep: state.stampSizeStep,
+            url: state.stampUrl.trim()
+          };
+        }
         if (state.stampTab === 'upload' && state.stampCleanCanvas) {
-          const sampled = sampleCanvasTo1Bit(state.stampCleanCanvas, maxStampDim, maxStampDim);
+          const sampled = sampleStampTo1Bit(state.stampCleanCanvas, maxStampDim, maxStampDim);
           return {
             mode: 2,
             colorIdx: state.stampColor,
@@ -3083,29 +3193,33 @@ Syamsu Hidaya</textarea>
         };
       }
 
-      const stampPayload = makeStampPayload(96);
+      const baseStDim = state.stampQuality || 152;
+      const stampSteps = [baseStDim, Math.round(baseStDim * 0.84), Math.round(baseStDim * 0.70), 96];
 
       if (state.sigActiveSource === 'draw' && state.sigDrawnStrokes.length > 0) {
         const vec = quantizeDrawnStrokes(state.sigDrawnStrokes);
-        const raw = packEnvelope({
-          title: state.title.trim(),
-          desc: state.description.trim(),
-          dateStr, verId, fontIdx,
-          inkIdx: state.sigInkIdx,
-          sigType: 3,
-          sigW: vec.w, sigH: vec.h,
-          sigStrokes: vec.strokes,
-          strokeWeight: state.strokeWeight,
-          stamp: stampPayload
-        });
-        const comp = await deflateBytes(raw);
-        finalFragment = `${comp.mode}=${bytesToBase64Url(comp.data)}`;
-        finalDecoded = unpackEnvelope(raw);
+        for (let i = 0; i < stampSteps.length; i++) {
+          const raw = packEnvelope({
+            title: state.title.trim(),
+            desc: state.description.trim(),
+            dateStr, verId, fontIdx,
+            inkIdx: state.sigInkIdx,
+            sigType: 3,
+            sigW: vec.w, sigH: vec.h,
+            sigStrokes: vec.strokes,
+            strokeWeight: state.strokeWeight,
+            stamp: makeStampPayload(stampSteps[i])
+          });
+          const comp = await deflateBytes(raw);
+          const frag = `${comp.mode}=${bytesToBase64Url(comp.data)}`;
+          finalFragment = frag;
+          finalDecoded = unpackEnvelope(raw);
+          if (!isUploadedStamp || (prefix.length + frag.length) <= budget) break;
+        }
       } else if (state.sigActiveSource === 'upload' && state.sigCleanCanvas) {
         if (state.sigQuality === 'vector') {
           // Adaptive photo-to-vector tracing (super sharp Retina Bezier strokes!)
           const epsLevels = [1.0, 1.35, 1.8, 2.3];
-          const stampDims = [96, 84, 72, 62];
           for (let i = 0; i < epsLevels.length; i++) {
             const vec = traceCanvasToVector(state.sigCleanCanvas, 240, 140, epsLevels[i]);
             if (vec.strokes.length === 0) break;
@@ -3118,7 +3232,7 @@ Syamsu Hidaya</textarea>
               sigW: vec.w, sigH: vec.h,
               sigStrokes: vec.strokes,
               strokeWeight: state.strokeWeight,
-              stamp: makeStampPayload(stampDims[i])
+              stamp: makeStampPayload(stampSteps[i])
             });
             const comp = await deflateBytes(raw);
             const frag = `${comp.mode}=${bytesToBase64Url(comp.data)}`;
@@ -3130,7 +3244,6 @@ Syamsu Hidaya</textarea>
         // Fallback or explicit Bitmap mode
         if (!finalFragment) {
           const dims = qualityPresets[state.sigQuality] || qualityPresets.compact;
-          const stampDims = [92, 80, 68, 58];
           for (let i = 0; i < dims.length; i++) {
             const [mw, mh] = dims[i];
             const sampled = sampleCanvasTo1Bit(state.sigCleanCanvas, mw, mh);
@@ -3142,7 +3255,7 @@ Syamsu Hidaya</textarea>
               sigType: 1,
               sigW: sampled.w, sigH: sampled.h,
               sigBits: sampled.bits,
-              stamp: makeStampPayload(stampDims[i] || 68)
+              stamp: makeStampPayload(stampSteps[i] || 96)
             });
             const comp = await deflateBytes(raw);
             const frag = `${comp.mode}=${bytesToBase64Url(comp.data)}`;
@@ -3152,17 +3265,21 @@ Syamsu Hidaya</textarea>
           }
         }
       } else {
-        const raw = packEnvelope({
-          title: state.title.trim(),
-          desc: state.description.trim(),
-          dateStr, verId, fontIdx,
-          inkIdx: state.sigInkIdx,
-          sigType: 0,
-          stamp: stampPayload
-        });
-        const comp = await deflateBytes(raw);
-        finalFragment = `${comp.mode}=${bytesToBase64Url(comp.data)}`;
-        finalDecoded = unpackEnvelope(raw);
+        for (let i = 0; i < stampSteps.length; i++) {
+          const raw = packEnvelope({
+            title: state.title.trim(),
+            desc: state.description.trim(),
+            dateStr, verId, fontIdx,
+            inkIdx: state.sigInkIdx,
+            sigType: 0,
+            stamp: makeStampPayload(stampSteps[i])
+          });
+          const comp = await deflateBytes(raw);
+          const frag = `${comp.mode}=${bytesToBase64Url(comp.data)}`;
+          finalFragment = frag;
+          finalDecoded = unpackEnvelope(raw);
+          if (!isUploadedStamp || (prefix.length + frag.length) <= budget) break;
+        }
       }
 
       return {
@@ -3789,8 +3906,17 @@ Syamsu Hidaya</textarea>
         document.querySelectorAll('[data-stamptab]').forEach(b => b.classList.toggle('active', b === btn));
         els.stampTabAuto.classList.toggle('hidden', tab !== 'auto');
         els.stampTabUpload.classList.toggle('hidden', tab !== 'upload');
+        els.stampTabUrl.classList.toggle('hidden', tab !== 'url');
         refreshPreview();
       });
+    });
+    els.selectStampQuality.addEventListener('change', () => {
+      state.stampQuality = parseInt(els.selectStampQuality.value, 10);
+      enableStampAndRefresh();
+    });
+    els.inputStampUrl.addEventListener('input', () => {
+      state.stampUrl = els.inputStampUrl.value;
+      enableStampAndRefresh();
     });
     els.selectStampShape.addEventListener('change', () => { state.stampShape = parseInt(els.selectStampShape.value, 10); enableStampAndRefresh(); });
     els.inputStampTop.addEventListener('input', () => { state.stampTop = els.inputStampTop.value; enableStampAndRefresh(); });
@@ -3929,6 +4055,8 @@ Syamsu Hidaya</textarea>
       state.stampRawImage = null;
       state.stampCleanCanvas = null;
       state.stampThreshold = 205;
+      state.stampQuality = 152;
+      state.stampUrl = 'stempel.png';
       state.logoSizePct = 22;
       state.logoPadding = 8;
       state.logoFrame = 'square';
@@ -3962,6 +4090,8 @@ Syamsu Hidaya</textarea>
       els.rangeStampSize.value = 3; els.valStampSize.textContent = '95%';
       els.rangeStampOpacity.value = 4; els.valStampOpacity.textContent = '72%';
       els.rangeStampThreshold.value = 205; els.valStampThreshold.textContent = '205';
+      els.selectStampQuality.value = '152';
+      els.inputStampUrl.value = 'stempel.png';
       els.stampFileName.textContent = 'Belum ada gambar stempel';
       updateThumb(els.stampThumb, null, '<span>Cap</span>');
       els.rangeLogoSize.value = 22; els.valLogoSize.textContent = '22%';
