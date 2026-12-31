@@ -976,9 +976,9 @@ Syamsu Hidaya</textarea>
                 <div class="field">
                   <div class="label-bar">
                     <label class="field-label" for="rangeSigThreshold">Sensitivitas Kertas</label>
-                    <span class="val-pill" id="valSigThreshold">185</span>
+                    <span class="val-pill" id="valSigThreshold">198</span>
                   </div>
-                  <input type="range" id="rangeSigThreshold" min="80" max="245" value="185" />
+                  <input type="range" id="rangeSigThreshold" min="80" max="245" value="198" />
                 </div>
                 <div class="field">
                   <label class="field-label" for="selectSigInkColor">Warna Tinta Hasil Scan</label>
@@ -989,13 +989,24 @@ Syamsu Hidaya</textarea>
                   </select>
                 </div>
               </div>
-              <div class="field">
-                <label class="field-label" for="selectSigQuality">Detail TTD vs Kepadatan QR</label>
-                <select id="selectSigQuality">
-                  <option value="compact" selected>Ringkas — QR Lebih Longgar &amp; Cepat Di-Scan (Rekomendasi)</option>
-                  <option value="balanced">Seimbang — Detail Jelas</option>
-                  <option value="high">Detail Tinggi — QR Lebih Rapat</option>
-                </select>
+              <div class="field-row">
+                <div class="field">
+                  <label class="field-label" for="selectSigQuality">Mode Ketajaman TTD di QR</label>
+                  <select id="selectSigQuality" autocomplete="off">
+                    <option value="vector" selected>Vektor Halus — Paling Tajam (Rekomendasi)</option>
+                    <option value="compact">Bitmap Ringkas — QR Longgar</option>
+                    <option value="high">Bitmap HD — Pertahankan Tebal Asli</option>
+                  </select>
+                </div>
+                <div class="field" id="vectorStrokeField">
+                  <label class="field-label" for="selectStrokeWeight">Ketebalan Garis Pena</label>
+                  <select id="selectStrokeWeight" autocomplete="off">
+                    <option value="12">Sangat Tipis (0.5mm)</option>
+                    <option value="16" selected>Tipis / Pena Biasa (Rekomendasi)</option>
+                    <option value="22">Sedang (Spidol Halus)</option>
+                    <option value="30">Tebal</option>
+                  </select>
+                </div>
               </div>
             </div>
           </div>
@@ -1596,7 +1607,32 @@ Syamsu Hidaya</textarea>
       return new Uint8Array(await resp.arrayBuffer());
     }
 
-    function packEnvelope({ title, desc, dateStr, verId, fontIdx, inkIdx, sigType, sigW, sigH, sigBits, sigStrokes }) {
+    function zzEncode(v) {
+      return (v >= 0 ? (v << 1) : ((-v) << 1) - 1) & 0xFF;
+    }
+
+    function zzDecode(b) {
+      return (b & 1) ? -((b + 1) >> 1) : (b >> 1);
+    }
+
+    function subdivideLongSegments(pts, maxStep = 115) {
+      if (pts.length <= 1) return pts;
+      const out = [pts[0]];
+      for (let i = 1; i < pts.length; i++) {
+        const [x0, y0] = out[out.length - 1];
+        const [x1, y1] = pts[i];
+        const steps = Math.max(1, Math.ceil(Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0)) / maxStep));
+        for (let s = 1; s <= steps; s++) {
+          out.push([
+            Math.round(x0 + ((x1 - x0) * s) / steps),
+            Math.round(y0 + ((y1 - y0) * s) / steps)
+          ]);
+        }
+      }
+      return out;
+    }
+
+    function packEnvelope({ title, desc, dateStr, verId, fontIdx, inkIdx, sigType, sigW, sigH, sigBits, sigStrokes, strokeWeight = 16 }) {
       const enc = new TextEncoder();
       const tBytes = enc.encode(title || '').subarray(0, 255);
       const dBytes = enc.encode(desc || '').subarray(0, 1024);
@@ -1632,6 +1668,23 @@ Syamsu Hidaya</textarea>
           }
           push(buf);
         }
+      } else if (sigType === 3 && sigStrokes) {
+        push([sigW & 0xFF, sigH & 0xFF, strokeWeight & 0xFF, Math.min(255, sigStrokes.length)]);
+        for (const st of sigStrokes.slice(0, 255)) {
+          const pts = subdivideLongSegments(st).slice(0, 255);
+          push([pts.length]);
+          const buf = new Uint8Array(pts.length * 2);
+          for (let i = 0; i < pts.length; i++) {
+            if (i === 0) {
+              buf[0] = pts[0][0] & 0xFF;
+              buf[1] = pts[0][1] & 0xFF;
+            } else {
+              buf[i * 2] = zzEncode(pts[i][0] - pts[i - 1][0]);
+              buf[i * 2 + 1] = zzEncode(pts[i][1] - pts[i - 1][1]);
+            }
+          }
+          push(buf);
+        }
       }
 
       const total = chunks.reduce((s, c) => s + c.length, 0);
@@ -1664,7 +1717,7 @@ Syamsu Hidaya</textarea>
         verId = dec.decode(buf.subarray(off, off + idLen)); off += idLen;
       }
 
-      let sigW = 0, sigH = 0, sigBits = null, sigStrokes = null;
+      let sigW = 0, sigH = 0, sigBits = null, sigStrokes = null, strokeWeight = 16;
       if (sigType === 1) {
         sigW = buf[off++];
         sigH = buf[off++];
@@ -1682,53 +1735,125 @@ Syamsu Hidaya</textarea>
           for (let p = 0; p < pCount; p++) pts.push([buf[off++], buf[off++]]);
           sigStrokes.push(pts);
         }
+      } else if (sigType === 3) {
+        sigW = buf[off++];
+        sigH = buf[off++];
+        strokeWeight = buf[off++] || 16;
+        const sCount = buf[off++];
+        sigStrokes = [];
+        for (let s = 0; s < sCount; s++) {
+          const pCount = buf[off++];
+          const pts = [];
+          let px = 0, py = 0;
+          for (let p = 0; p < pCount; p++) {
+            if (p === 0) {
+              px = buf[off++];
+              py = buf[off++];
+            } else {
+              px += zzDecode(buf[off++]);
+              py += zzDecode(buf[off++]);
+            }
+            pts.push([px, py]);
+          }
+          sigStrokes.push(pts);
+        }
       }
 
-      return { title, desc, dateStr, verId, fontIdx, inkIdx, sigType, sigW, sigH, sigBits, sigStrokes };
+      return { title, desc, dateStr, verId, fontIdx, inkIdx, sigType, sigW, sigH, sigBits, sigStrokes, strokeWeight };
     }
 
     /**
-     * Render decoded signature (bitmap OR vector strokes) smoothly onto a canvas
+     * Pure-JS separable 2D smoothing (100% consistent across iOS Safari, Android Chrome & Desktop)
+     */
+    function smoothAlphaBuffer(alpha, w, h, radius = 2) {
+      const tmp = new Float32Array(w * h);
+      const out = new Float32Array(w * h);
+      const win = radius * 2 + 1;
+
+      // Horizontal pass
+      for (let y = 0; y < h; y++) {
+        const row = y * w;
+        for (let x = 0; x < w; x++) {
+          let sum = 0;
+          for (let dx = -radius; dx <= radius; dx++) {
+            const nx = Math.max(0, Math.min(w - 1, x + dx));
+            sum += alpha[row + nx];
+          }
+          tmp[row + x] = sum / win;
+        }
+      }
+      // Vertical pass
+      for (let y = 0; y < h; y++) {
+        const row = y * w;
+        for (let x = 0; x < w; x++) {
+          let sum = 0;
+          for (let dy = -radius; dy <= radius; dy++) {
+            const ny = Math.max(0, Math.min(h - 1, y + dy));
+            sum += tmp[ny * w + x];
+          }
+          out[row + x] = sum / win;
+        }
+      }
+      return out;
+    }
+
+    /**
+     * Render decoded signature (Retina Vector Strokes OR iOS-safe Smooth Upscaled Bitmap)
      */
     function renderDecodedSignatureCanvas(decoded) {
       if (!decoded || decoded.sigType === 0) return null;
       const inkColor = INK_PALETTE[decoded.inkIdx] || INK_PALETTE[0];
 
-      if (decoded.sigType === 2 && decoded.sigStrokes && decoded.sigStrokes.length) {
-        const scale = 3;
-        const pad = 16;
-        const w = Math.max(120, decoded.sigW * scale + pad * 2);
-        const h = Math.max(60, decoded.sigH * scale + pad * 2);
+      // Vector Signatures (sigType 2 & 3): Ultra-crisp Retina Bezier rendering!
+      if ((decoded.sigType === 2 || decoded.sigType === 3) && decoded.sigStrokes && decoded.sigStrokes.length) {
+        const targetW = 960;
+        const pad = 28;
+        const scale = Math.max(2.5, Math.min(5, (targetW - pad * 2) / Math.max(40, decoded.sigW)));
+        const w = Math.round(decoded.sigW * scale + pad * 2);
+        const h = Math.round(decoded.sigH * scale + pad * 2);
         const c = document.createElement('canvas');
         c.width = w;
         c.height = h;
         const ctx = c.getContext('2d');
         ctx.strokeStyle = inkColor;
-        ctx.lineWidth = 3.2;
+        ctx.fillStyle = inkColor;
+        const baseWeight = (decoded.strokeWeight || 16) / 10;
+        ctx.lineWidth = Math.max(2.4, baseWeight * scale * 0.72);
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
+
         for (const pts of decoded.sigStrokes) {
           if (!pts.length) continue;
+          if (pts.length === 1) {
+            ctx.beginPath();
+            ctx.arc(pad + pts[0][0] * scale, pad + pts[0][1] * scale, ctx.lineWidth * 0.55, 0, Math.PI * 2);
+            ctx.fill();
+            continue;
+          }
           ctx.beginPath();
           ctx.moveTo(pad + pts[0][0] * scale, pad + pts[0][1] * scale);
-          for (let i = 1; i < pts.length; i++) {
-            const p0 = pts[i - 1], p1 = pts[i];
-            const mx = pad + ((p0[0] + p1[0]) / 2) * scale;
-            const my = pad + ((p0[1] + p1[1]) / 2) * scale;
-            ctx.quadraticCurveTo(pad + p0[0] * scale, pad + p0[1] * scale, mx, my);
+          if (pts.length === 2) {
+            ctx.lineTo(pad + pts[1][0] * scale, pad + pts[1][1] * scale);
+          } else {
+            for (let i = 1; i < pts.length - 1; i++) {
+              const p1 = pts[i], p2 = pts[i + 1];
+              const mx = pad + ((p1[0] + p2[0]) / 2) * scale;
+              const my = pad + ((p1[1] + p2[1]) / 2) * scale;
+              ctx.quadraticCurveTo(pad + p1[0] * scale, pad + p1[1] * scale, mx, my);
+            }
+            const last = pts[pts.length - 1];
+            ctx.lineTo(pad + last[0] * scale, pad + last[1] * scale);
           }
-          const last = pts[pts.length - 1];
-          ctx.lineTo(pad + last[0] * scale, pad + last[1] * scale);
           ctx.stroke();
         }
         return c;
       }
 
+      // Bitmap Signature (sigType 1): Pure-JS Bilinear + Separable Smooth + Crisp S-Curve (works on iOS Safari!)
       if (decoded.sigType === 1 && decoded.sigBits && decoded.sigW && decoded.sigH) {
         const sw = decoded.sigW, sh = decoded.sigH;
         const rawC = document.createElement('canvas');
-        rawC.width = sw;
-        rawC.height = sh;
+        rawC.width = sw; rawC.height = sh;
         const rCtx = rawC.getContext('2d');
         const imgData = rCtx.createImageData(sw, sh);
         const d = imgData.data;
@@ -1747,28 +1872,35 @@ Syamsu Hidaya</textarea>
         }
         rCtx.putImageData(imgData, 0, 0);
 
-        // Smooth anti-aliased 3x upscale so curves look silky and crisp on mobile screens
-        const scale = 3;
+        const scale = 4;
+        const ow = sw * scale, oh = sh * scale;
         const out = document.createElement('canvas');
-        out.width = sw * scale;
-        out.height = sh * scale;
-        const oCtx = out.getContext('2d');
+        out.width = ow; out.height = oh;
+        const oCtx = out.getContext('2d', { willReadFrequently: true });
         oCtx.imageSmoothingEnabled = true;
         oCtx.imageSmoothingQuality = 'high';
-        oCtx.filter = 'blur(0.6px)';
-        oCtx.drawImage(rawC, 0, 0, out.width, out.height);
-        oCtx.filter = 'none';
+        oCtx.drawImage(rawC, 0, 0, ow, oh);
 
-        // Crisp alpha curve to remove blur fuzziness while keeping smooth anti-aliased edges
-        const upData = oCtx.getImageData(0, 0, out.width, out.height);
+        const upData = oCtx.getImageData(0, 0, ow, oh);
         const ud = upData.data;
-        for (let i = 0; i < ud.length; i += 4) {
-          const a = ud[i + 3];
-          if (a < 65) {
-            ud[i + 3] = 0;
+        const alphaIn = new Float32Array(ow * oh);
+        for (let i = 0; i < ow * oh; i++) alphaIn[i] = ud[i * 4 + 3];
+
+        // Two-pass pure-JS box blur = smooth Gaussian approximation (works identically on iOS Safari!)
+        const s1 = smoothAlphaBuffer(alphaIn, ow, oh, 2);
+        const s2 = smoothAlphaBuffer(s1, ow, oh, 1);
+
+        for (let i = 0; i < ow * oh; i++) {
+          const v = s2[i];
+          const p = i * 4;
+          if (v < 92) {
+            ud[p + 3] = 0;
           } else {
-            ud[i] = cr; ud[i + 1] = cg; ud[i + 2] = cb;
-            ud[i + 3] = Math.min(255, Math.round((a - 65) * 1.95));
+            // Smooth crisp edge transition between 92..165 -> 0..255
+            const t = Math.min(1, (v - 92) / 73);
+            const crisp = t * t * (3 - 2 * t);
+            ud[p] = cr; ud[p + 1] = cg; ud[p + 2] = cb;
+            ud[p + 3] = Math.round(crisp * 255);
           }
         }
         oCtx.putImageData(upData, 0, 0);
@@ -1900,9 +2032,10 @@ Syamsu Hidaya</textarea>
       sigDrawnStrokes: [],    // vector strokes from Draw Pad
       sigActiveSource: null,  // 'upload' | 'draw' | null
       sigRemoveBg: true,
-      sigThreshold: 185,
+      sigThreshold: 198,
       sigInkIdx: 0,
-      sigQuality: 'compact',  // 'compact' | 'balanced' | 'high'
+      sigQuality: 'vector',   // 'vector' | 'compact' | 'high'
+      strokeWeight: 16,
 
       baseUrl: defaultHostedBase,
       qrStyle: 'square',
@@ -1953,6 +2086,8 @@ Syamsu Hidaya</textarea>
       valSigThreshold: $('valSigThreshold'),
       selectSigInkColor: $('selectSigInkColor'),
       selectSigQuality: $('selectSigQuality'),
+      selectStrokeWeight: $('selectStrokeWeight'),
+      vectorStrokeField: $('vectorStrokeField'),
 
       chkEnableLogo: $('chkEnableLogo'),
       fileLogo: $('fileLogo'),
@@ -2089,7 +2224,336 @@ Syamsu Hidaya</textarea>
     }
 
     /**
-     * Max-pooling 1-bit sampler: preserves even ultra-thin pen strokes from high-res photos!
+     * Selective 1px break closer (bridges hair-thin line breaks without thickening strokes)
+     */
+    function bridgeSinglePixelBreaks(bin, w, h) {
+      const out = new Uint8Array(bin);
+      for (let y = 1; y < h - 1; y++) {
+        const r = y * w;
+        for (let x = 1; x < w - 1; x++) {
+          const i = r + x;
+          if (bin[i]) continue;
+          const l = bin[i - 1], ri = bin[i + 1], u = bin[i - w], d = bin[i + w];
+          if ((l && ri && !u && !d) || (u && d && !l && !ri)) out[i] = 1;
+        }
+      }
+      return out;
+    }
+
+    /**
+     * Remove isolated noise speckles (< minPixels connected component)
+     */
+    function removeSpeckles(bin, w, h, minPixels = 4) {
+      const visited = new Uint8Array(w * h);
+      const out = new Uint8Array(bin);
+      const stack = [];
+      for (let i = 0; i < w * h; i++) {
+        if (!bin[i] || visited[i]) continue;
+        const comp = [];
+        stack.push(i);
+        visited[i] = 1;
+        while (stack.length) {
+          const cur = stack.pop();
+          comp.push(cur);
+          const cx = cur % w, cy = (cur / w) | 0;
+          for (let dy = -1; dy <= 1; dy++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              if (!dx && !dy) continue;
+              const nx = cx + dx, ny = cy + dy;
+              if (nx >= 0 && nx < w && ny >= 0 && ny < h) {
+                const ni = ny * w + nx;
+                if (bin[ni] && !visited[ni]) { visited[ni] = 1; stack.push(ni); }
+              }
+            }
+          }
+        }
+        if (comp.length < minPixels) {
+          for (const idx of comp) out[idx] = 0;
+        }
+      }
+      return out;
+    }
+
+    /**
+     * Zhang-Suen Thinning + L-corner staircase removal for crisp 1px centerline
+     */
+    function zhangSuenThin(bin, w, h) {
+      const img = new Uint8Array(bin);
+      const marker = new Uint8Array(w * h);
+      let changed = true, iter = 0;
+      while (changed && iter < 40) {
+        changed = false; iter++;
+        for (let step = 0; step < 2; step++) {
+          marker.fill(0);
+          for (let y = 1; y < h - 1; y++) {
+            const row = y * w;
+            for (let x = 1; x < w - 1; x++) {
+              const i = row + x;
+              if (!img[i]) continue;
+              const p2 = img[i - w], p3 = img[i - w + 1], p4 = img[i + 1], p5 = img[i + w + 1];
+              const p6 = img[i + w], p7 = img[i + w - 1], p8 = img[i - 1], p9 = img[i - w - 1];
+              const B = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
+              if (B < 2 || B > 6) continue;
+              const A = (p2 === 0 && p3 === 1 ? 1 : 0) + (p3 === 0 && p4 === 1 ? 1 : 0) +
+                        (p4 === 0 && p5 === 1 ? 1 : 0) + (p5 === 0 && p6 === 1 ? 1 : 0) +
+                        (p6 === 0 && p7 === 1 ? 1 : 0) + (p7 === 0 && p8 === 1 ? 1 : 0) +
+                        (p8 === 0 && p9 === 1 ? 1 : 0) + (p9 === 0 && p2 === 1 ? 1 : 0);
+              if (A !== 1) continue;
+              if (step === 0) {
+                if (p2 * p4 * p6 === 0 && p4 * p6 * p8 === 0) { marker[i] = 1; changed = true; }
+              } else {
+                if (p2 * p4 * p8 === 0 && p2 * p6 * p8 === 0) { marker[i] = 1; changed = true; }
+              }
+            }
+          }
+          for (let i = 0; i < w * h; i++) if (marker[i]) img[i] = 0;
+        }
+      }
+      // Remove redundant L-shaped 8-connected staircase corners
+      for (let y = 1; y < h - 1; y++) {
+        const r = y * w;
+        for (let x = 1; x < w - 1; x++) {
+          const i = r + x;
+          if (!img[i]) continue;
+          const u = img[i - w], d = img[i + w], l = img[i - 1], ri = img[i + 1];
+          const ul = img[i - w - 1], ur = img[i - w + 1], dl = img[i + w - 1], dr = img[i + w + 1];
+          if ((u && ri && !dl && !l && !d) || (u && l && !dr && !ri && !d) ||
+              (d && ri && !ul && !l && !u) || (d && l && !ur && !ri && !u)) {
+            img[i] = 0;
+          }
+        }
+      }
+      return img;
+    }
+
+    /**
+     * Prune tiny dead-end skeleton spurs (<= maxLen pixels) branching off junctions
+     */
+    function pruneSpurs(skel, w, h, maxLen = 3) {
+      const dirs = [[-1,0],[1,0],[0,-1],[0,1],[-1,-1],[1,-1],[-1,1],[1,1]];
+      const img = new Uint8Array(skel);
+      const getNb = (x, y) => {
+        const nb = [];
+        for (const [dx, dy] of dirs) {
+          const nx = x + dx, ny = y + dy;
+          if (nx >= 0 && nx < w && ny >= 0 && ny < h && img[ny * w + nx]) nb.push([nx, ny]);
+        }
+        return nb;
+      };
+      for (let pass = 0; pass < 3; pass++) {
+        let changed = false;
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < w; x++) {
+            if (!img[y * w + x]) continue;
+            const nb = getNb(x, y);
+            if (nb.length !== 1) continue;
+            const branch = [[x, y]];
+            let px = x, py = y, cx = nb[0][0], cy = nb[0][1], hitJ = false;
+            while (branch.length <= maxLen) {
+              const cnb = getNb(cx, cy);
+              if (cnb.length >= 3) { hitJ = true; break; }
+              if (cnb.length === 1) break;
+              branch.push([cx, cy]);
+              const next = (cnb[0][0] === px && cnb[0][1] === py) ? cnb[1] : cnb[0];
+              px = cx; py = cy; cx = next[0]; cy = next[1];
+            }
+            if (hitJ && branch.length <= maxLen) {
+              for (const [bx, by] of branch) img[by * w + bx] = 0;
+              changed = true;
+            }
+          }
+        }
+        if (!changed) break;
+      }
+      return img;
+    }
+
+    function smoothPolyline(pts, passes = 2) {
+      let cur = pts;
+      for (let p = 0; p < passes; p++) {
+        if (cur.length <= 2) return cur;
+        const next = [cur[0]];
+        for (let i = 1; i < cur.length - 1; i++) {
+          next.push([
+            0.25 * cur[i - 1][0] + 0.5 * cur[i][0] + 0.25 * cur[i + 1][0],
+            0.25 * cur[i - 1][1] + 0.5 * cur[i][1] + 0.25 * cur[i + 1][1]
+          ]);
+        }
+        next.push(cur[cur.length - 1]);
+        cur = next;
+      }
+      return cur;
+    }
+
+    function polylineLength(pts) {
+      let s = 0;
+      for (let i = 1; i < pts.length; i++) s += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+      return s;
+    }
+
+    /**
+     * Trace 1px skeleton into silky-smooth, gap-stitched, barb-free vector polylines
+     */
+    function traceCanvasToVector(canvas, maxW = 240, maxH = 140, rdpEps = 0.95) {
+      const sw = canvas.width, sh = canvas.height;
+      const ratio = Math.min(maxW / sw, maxH / sh, 1);
+      const tw = Math.max(32, Math.min(250, Math.round(sw * ratio)));
+      const th = Math.max(20, Math.min(220, Math.round(sh * ratio)));
+
+      const srcData = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, sw, sh).data;
+      const rawBin = new Uint8Array(tw * th);
+      for (let ty = 0; ty < th; ty++) {
+        const sy0 = Math.floor((ty * sh) / th);
+        const sy1 = Math.max(sy0 + 1, Math.ceil(((ty + 1) * sh) / th));
+        for (let tx = 0; tx < tw; tx++) {
+          const sx0 = Math.floor((tx * sw) / tw);
+          const sx1 = Math.max(sx0 + 1, Math.ceil(((tx + 1) * sw) / tw));
+          let maxA = 0;
+          for (let y = sy0; y < sy1 && y < sh; y++) {
+            for (let x = sx0; x < sx1 && x < sw; x++) {
+              const a = srcData[(y * sw + x) * 4 + 3];
+              if (a > maxA) maxA = a;
+            }
+          }
+          if (maxA >= 32) rawBin[ty * tw + tx] = 1;
+        }
+      }
+
+      const bridged = bridgeSinglePixelBreaks(rawBin, tw, th);
+      const cleanBin = removeSpeckles(bridged, tw, th, 4);
+      const thinned = zhangSuenThin(cleanBin, tw, th);
+      const skel = pruneSpurs(thinned, tw, th, 3);
+
+      const dirs = [[-1,0],[1,0],[0,-1],[0,1],[-1,-1],[1,-1],[-1,1],[1,1]];
+      const deg = new Uint8Array(tw * th);
+      for (let y = 0; y < th; y++) {
+        for (let x = 0; x < tw; x++) {
+          const i = y * tw + x;
+          if (!skel[i]) continue;
+          let d = 0;
+          for (const [dx, dy] of dirs) {
+            const nx = x + dx, ny = y + dy;
+            if (nx >= 0 && nx < tw && ny >= 0 && ny < th && skel[ny * tw + nx]) d++;
+          }
+          deg[i] = d;
+        }
+      }
+
+      const visited = new Uint8Array(tw * th);
+      const paths = [];
+
+      function findAdjacentVisited(x, y, excludeX, excludeY) {
+        for (const [dx, dy] of dirs) {
+          const nx = x + dx, ny = y + dy;
+          if (nx < 0 || nx >= tw || ny < 0 || ny >= th) continue;
+          if (nx === excludeX && ny === excludeY) continue;
+          if (skel[ny * tw + nx] && visited[ny * tw + nx]) return [nx, ny];
+        }
+        return null;
+      }
+
+      function walkFrom(startX, startY) {
+        const path = [];
+        const pre = findAdjacentVisited(startX, startY, -1, -1);
+        if (pre) path.push(pre);
+        path.push([startX, startY]);
+        visited[startY * tw + startX] = 1;
+
+        let cx = startX, cy = startY, vx = 0, vy = 0;
+        while (true) {
+          let best = null, bestScore = -Infinity;
+          for (const [dx, dy] of dirs) {
+            const nx = cx + dx, ny = cy + dy;
+            if (nx < 0 || nx >= tw || ny < 0 || ny >= th) continue;
+            const ni = ny * tw + nx;
+            if (!skel[ni] || visited[ni]) continue;
+            const len = Math.hypot(dx, dy);
+            let score = (vx || vy) ? ((dx * vx + dy * vy) / (len * Math.hypot(vx, vy))) : (len === 1 ? 0.1 : 0);
+            if (deg[ni] === 2) score += 0.15;
+            if (score > bestScore) { bestScore = score; best = [nx, ny, dx, dy]; }
+          }
+          if (!best) {
+            const prevPt = path.length >= 2 ? path[path.length - 2] : [-1, -1];
+            const post = findAdjacentVisited(cx, cy, prevPt[0], prevPt[1]);
+            if (post && (path.length >= 4 || (post[0] !== path[0][0] || post[1] !== path[0][1]))) path.push(post);
+            break;
+          }
+          const [nx, ny, dx, dy] = best;
+          visited[ny * tw + nx] = 1;
+          path.push([nx, ny]);
+          vx = vx * 0.55 + dx * 0.45;
+          vy = vy * 0.55 + dy * 0.45;
+          cx = nx; cy = ny;
+        }
+        return path;
+      }
+
+      for (let y = 0; y < th; y++) {
+        for (let x = 0; x < tw; x++) {
+          const i = y * tw + x;
+          if (skel[i] && !visited[i] && deg[i] === 1) {
+            const p = walkFrom(x, y);
+            if (polylineLength(p) >= 3.8) paths.push(p);
+          }
+        }
+      }
+      for (let y = 0; y < th; y++) {
+        for (let x = 0; x < tw; x++) {
+          const i = y * tw + x;
+          if (skel[i] && !visited[i]) {
+            const p = walkFrom(x, y);
+            if (polylineLength(p) >= 3.8) paths.push(p);
+          }
+        }
+      }
+
+      // Stitch nearby broken endpoints (both head & tail) so thin pen curves stay continuous
+      const merged = [];
+      const used = new Uint8Array(paths.length);
+      for (let i = 0; i < paths.length; i++) {
+        if (used[i]) continue;
+        let chain = paths[i].slice();
+        used[i] = 1;
+        let extended = true;
+        while (extended) {
+          extended = false;
+          const tail = chain[chain.length - 1];
+          const head = chain[0];
+          let bestJ = -1, bestDist = 6.2, attachAt = 'tail', flip = false;
+          for (let j = 0; j < paths.length; j++) {
+            if (used[j]) continue;
+            const pj = paths[j];
+            const pStart = pj[0], pEnd = pj[pj.length - 1];
+            const dTS = Math.hypot(tail[0] - pStart[0], tail[1] - pStart[1]);
+            const dTE = Math.hypot(tail[0] - pEnd[0], tail[1] - pEnd[1]);
+            const dHS = Math.hypot(head[0] - pStart[0], head[1] - pStart[1]);
+            const dHE = Math.hypot(head[0] - pEnd[0], head[1] - pEnd[1]);
+            if (dTS < bestDist) { bestDist = dTS; bestJ = j; attachAt = 'tail'; flip = false; }
+            if (dTE < bestDist) { bestDist = dTE; bestJ = j; attachAt = 'tail'; flip = true; }
+            if (dHE < bestDist) { bestDist = dHE; bestJ = j; attachAt = 'head'; flip = false; }
+            if (dHS < bestDist) { bestDist = dHS; bestJ = j; attachAt = 'head'; flip = true; }
+          }
+          if (bestJ !== -1) {
+            used[bestJ] = 1;
+            const seg = flip ? paths[bestJ].slice().reverse() : paths[bestJ];
+            chain = attachAt === 'tail' ? chain.concat(seg) : seg.concat(chain);
+            extended = true;
+          }
+        }
+        merged.push(chain);
+      }
+
+      const simplified = merged
+        .map(p => smoothPolyline(p, 2))
+        .map(p => rdpSimplify(p, rdpEps))
+        .map(p => p.map(([x, y]) => [Math.max(0, Math.min(tw, Math.round(x))), Math.max(0, Math.min(th, Math.round(y)))]))
+        .filter(p => p.length >= 2);
+
+      return { w: tw, h: th, strokes: simplified };
+    }
+
+    /**
+     * Max-pooling 1-bit sampler with speckle removal (for Bitmap mode)
      */
     function sampleCanvasTo1Bit(canvas, maxW, maxH) {
       const sw = canvas.width, sh = canvas.height;
@@ -2098,7 +2562,7 @@ Syamsu Hidaya</textarea>
       const th = Math.max(16, Math.min(180, Math.round(sh * ratio)));
 
       const srcData = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, sw, sh).data;
-      const bits = new Uint8Array(Math.ceil((tw * th) / 8));
+      const rawBin = new Uint8Array(tw * th);
 
       for (let ty = 0; ty < th; ty++) {
         const sy0 = Math.floor((ty * sh) / th);
@@ -2106,7 +2570,6 @@ Syamsu Hidaya</textarea>
         for (let tx = 0; tx < tw; tx++) {
           const sx0 = Math.floor((tx * sw) / tw);
           const sx1 = Math.max(sx0 + 1, Math.ceil(((tx + 1) * sw) / tw));
-
           let maxAlpha = 0;
           for (let y = sy0; y < sy1 && y < sh; y++) {
             for (let x = sx0; x < sx1 && x < sw; x++) {
@@ -2114,11 +2577,14 @@ Syamsu Hidaya</textarea>
               if (a > maxAlpha) maxAlpha = a;
             }
           }
-          if (maxAlpha >= 60) {
-            const idx = ty * tw + tx;
-            bits[idx >> 3] |= (1 << (7 - (idx & 7)));
-          }
+          if (maxAlpha >= 60) rawBin[ty * tw + tx] = 1;
         }
+      }
+
+      const cleanBin = removeSpeckles(rawBin, tw, th, 4);
+      const bits = new Uint8Array(Math.ceil((tw * th) / 8));
+      for (let i = 0; i < tw * th; i++) {
+        if (cleanBin[i]) bits[i >> 3] |= (1 << (7 - (i & 7)));
       }
       return { w: tw, h: th, bits };
     }
@@ -2213,32 +2679,59 @@ Syamsu Hidaya</textarea>
           desc: state.description.trim(),
           dateStr, verId, fontIdx,
           inkIdx: state.sigInkIdx,
-          sigType: 2,
+          sigType: 3,
           sigW: vec.w, sigH: vec.h,
-          sigStrokes: vec.strokes
+          sigStrokes: vec.strokes,
+          strokeWeight: state.strokeWeight
         });
         const comp = await deflateBytes(raw);
         finalFragment = `${comp.mode}=${bytesToBase64Url(comp.data)}`;
         finalDecoded = unpackEnvelope(raw);
       } else if (state.sigActiveSource === 'upload' && state.sigCleanCanvas) {
-        const dims = qualityPresets[state.sigQuality] || qualityPresets.compact;
-        for (let i = 0; i < dims.length; i++) {
-          const [mw, mh] = dims[i];
-          const sampled = sampleCanvasTo1Bit(state.sigCleanCanvas, mw, mh);
-          const raw = packEnvelope({
-            title: state.title.trim(),
-            desc: state.description.trim(),
-            dateStr, verId, fontIdx,
-            inkIdx: state.sigInkIdx,
-            sigType: 1,
-            sigW: sampled.w, sigH: sampled.h,
-            sigBits: sampled.bits
-          });
-          const comp = await deflateBytes(raw);
-          const frag = `${comp.mode}=${bytesToBase64Url(comp.data)}`;
-          finalFragment = frag;
-          finalDecoded = unpackEnvelope(raw);
-          if ((prefix.length + frag.length) <= budget) break;
+        if (state.sigQuality === 'vector') {
+          // Adaptive photo-to-vector tracing (super sharp Retina Bezier strokes!)
+          const epsLevels = [1.0, 1.35, 1.8, 2.3];
+          for (let i = 0; i < epsLevels.length; i++) {
+            const vec = traceCanvasToVector(state.sigCleanCanvas, 240, 140, epsLevels[i]);
+            if (vec.strokes.length === 0) break;
+            const raw = packEnvelope({
+              title: state.title.trim(),
+              desc: state.description.trim(),
+              dateStr, verId, fontIdx,
+              inkIdx: state.sigInkIdx,
+              sigType: 3,
+              sigW: vec.w, sigH: vec.h,
+              sigStrokes: vec.strokes,
+              strokeWeight: state.strokeWeight
+            });
+            const comp = await deflateBytes(raw);
+            const frag = `${comp.mode}=${bytesToBase64Url(comp.data)}`;
+            finalFragment = frag;
+            finalDecoded = unpackEnvelope(raw);
+            if ((prefix.length + frag.length) <= budget) break;
+          }
+        }
+        // Fallback or explicit Bitmap mode
+        if (!finalFragment) {
+          const dims = qualityPresets[state.sigQuality] || qualityPresets.compact;
+          for (let i = 0; i < dims.length; i++) {
+            const [mw, mh] = dims[i];
+            const sampled = sampleCanvasTo1Bit(state.sigCleanCanvas, mw, mh);
+            const raw = packEnvelope({
+              title: state.title.trim(),
+              desc: state.description.trim(),
+              dateStr, verId, fontIdx,
+              inkIdx: state.sigInkIdx,
+              sigType: 1,
+              sigW: sampled.w, sigH: sampled.h,
+              sigBits: sampled.bits
+            });
+            const comp = await deflateBytes(raw);
+            const frag = `${comp.mode}=${bytesToBase64Url(comp.data)}`;
+            finalFragment = frag;
+            finalDecoded = unpackEnvelope(raw);
+            if ((prefix.length + frag.length) <= budget) break;
+          }
         }
       } else {
         const raw = packEnvelope({
@@ -2521,10 +3014,14 @@ Syamsu Hidaya</textarea>
       } else {
         els.scanStatusPill.classList.remove('warn');
         const eccMap = { H: '30%', Q: '25%', M: '15%' };
-        const hasSig = state.lastDecoded && state.lastDecoded.sigType > 0;
-        els.scanStatusText.textContent = hasSig
-          ? `TTD + Teks di Dalam QR • ECC ${state.ecc} (${eccMap[state.ecc]})`
-          : `Siap Scan • ECC ${state.ecc} (${eccMap[state.ecc]})`;
+        const dec = state.lastDecoded;
+        if (dec && (dec.sigType === 2 || dec.sigType === 3)) {
+          els.scanStatusText.textContent = `Vektor Tajam (${dec.sigStrokes.length} garis) • ECC ${state.ecc} (${eccMap[state.ecc]})`;
+        } else if (dec && dec.sigType === 1) {
+          els.scanStatusText.textContent = `Bitmap TTD (${dec.sigW}×${dec.sigH}) • ECC ${state.ecc} (${eccMap[state.ecc]})`;
+        } else {
+          els.scanStatusText.textContent = `Siap Scan • ECC ${state.ecc} (${eccMap[state.ecc]})`;
+        }
       }
 
       // Highlight hosting notice if local file:// and no URL entered
@@ -2813,7 +3310,15 @@ Syamsu Hidaya</textarea>
       els.selectPadInk.value = String(state.sigInkIdx);
       refreshPreview();
     });
-    els.selectSigQuality.addEventListener('change', () => { state.sigQuality = els.selectSigQuality.value; refreshPreview(); });
+    els.selectSigQuality.addEventListener('change', () => {
+      state.sigQuality = els.selectSigQuality.value;
+      els.vectorStrokeField.classList.toggle('hidden', state.sigQuality !== 'vector');
+      refreshPreview();
+    });
+    els.selectStrokeWeight.addEventListener('change', () => {
+      state.strokeWeight = parseInt(els.selectStrokeWeight.value, 10);
+      refreshPreview();
+    });
 
     els.chkEnableLogo.addEventListener('change', () => { state.enableLogo = els.chkEnableLogo.checked; refreshPreview(); });
     els.btnPickLogo.addEventListener('click', () => els.fileLogo.click());
@@ -2906,7 +3411,8 @@ Syamsu Hidaya</textarea>
       state.sigRemoveBg = true;
       state.sigThreshold = 185;
       state.sigInkIdx = 0;
-      state.sigQuality = 'compact';
+      state.sigQuality = 'vector';
+      state.strokeWeight = 16;
       state.logoSizePct = 22;
       state.logoPadding = 8;
       state.logoFrame = 'square';
@@ -2927,7 +3433,9 @@ Syamsu Hidaya</textarea>
       els.chkSigRemoveBg.checked = true;
       els.rangeSigThreshold.value = 185; els.valSigThreshold.textContent = '185';
       els.selectSigInkColor.value = '0'; els.selectPadInk.value = '0';
-      els.selectSigQuality.value = 'compact';
+      els.selectSigQuality.value = 'vector';
+      els.selectStrokeWeight.value = '16';
+      els.vectorStrokeField.classList.remove('hidden');
       els.rangeLogoSize.value = 22; els.valLogoSize.textContent = '22%';
       els.rangeLogoPad.value = 8; els.valLogoPad.textContent = '8 px';
       els.selectLogoFrame.value = 'square';
@@ -2974,6 +3482,10 @@ Syamsu Hidaya</textarea>
       // Generator Mode
       els.verifyModeRoot.classList.add('hidden');
       els.generatorRoot.classList.remove('hidden');
+      els.selectSigQuality.value = state.sigQuality;
+      els.selectStrokeWeight.value = String(state.strokeWeight);
+      els.rangeSigThreshold.value = state.sigThreshold;
+      els.valSigThreshold.textContent = state.sigThreshold;
       if (defaultHostedBase) els.inputBaseUrl.value = defaultHostedBase;
       restoreDraft();
       await applyUploadedLogo(DEFAULT_LOGO_SVG, 'Contoh Logo Instansi (Bawaan)');
