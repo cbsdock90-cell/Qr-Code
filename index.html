@@ -826,11 +826,6 @@
       </div>
       <div class="verify-body" id="fullVerifyBody"></div>
     </div>
-
-    <div class="verify-footer-actions">
-      <button type="button" class="btn btn-primary btn-sm" id="btnPrintVerify">Cetak / Simpan PDF</button>
-      <button type="button" class="btn btn-secondary btn-sm" id="btnBackToGenerator">Buat QR Tanda Tangan Baru</button>
-    </div>
   </div>
 
   <!-- =========================================================================
@@ -2476,8 +2471,6 @@ Syamsu Hidaya</textarea>
     const els = {
       verifyModeRoot: $('verifyModeRoot'),
       fullVerifyBody: $('fullVerifyBody'),
-      btnPrintVerify: $('btnPrintVerify'),
-      btnBackToGenerator: $('btnBackToGenerator'),
       generatorRoot: $('generatorRoot'),
 
       inputTitle: $('inputTitle'),
@@ -4020,11 +4013,6 @@ Syamsu Hidaya</textarea>
       if (!state.lastHashFragment) return;
       const testUrl = location.href.split('#')[0].split('?')[0] + state.lastHashFragment;
       window.open(testUrl, '_blank', 'noopener');
-    });
-
-    els.btnPrintVerify.addEventListener('click', () => window.print());
-    els.btnBackToGenerator.addEventListener('click', () => {
-      location.href = location.href.split('#')[0].split('?')[0];
     });
 
     els.btnResetAll.addEventListener('click', async () => {
